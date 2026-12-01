@@ -432,9 +432,9 @@ func (h *InvokerExecuteTaskHandler) startWorkflows(
 			if err != nil {
 				logger.Info("failed to start workflow", tag.Error(err))
 
-				// Don't count "already started" for the error metric or retry, as it is most likely
-				// due to misconfiguration.
-				if !isAlreadyStartedError(err) {
+				// "Already started" and BUSY_WORKFLOW are both workflow ID collisions between
+				// buffered starts (e.g. multiple triggers in the same second), not server faults.
+				if !isAlreadyStartedError(err) && !isBusyWorkflowError(err) {
 					metricsWithTag.Counter(metrics.ScheduleActionErrors.Name()).Record(1)
 				}
 
@@ -829,6 +829,14 @@ func (h *InvokerExecuteTaskHandler) getRateLimiterPermission() (delay time.Durat
 func isAlreadyStartedError(err error) bool {
 	var expectedErr *serviceerror.WorkflowExecutionAlreadyStarted
 	return errors.As(err, &expectedErr)
+}
+
+// isBusyWorkflowError matches history's WorkflowIdReuseMinimalInterval rejection. Request IDs
+// are stable per buffered start, so this only fires for a different start reusing the same
+// workflow ID.
+func isBusyWorkflowError(err error) bool {
+	re, ok := errors.AsType[*serviceerror.ResourceExhausted](err)
+	return ok && re.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW
 }
 
 func isRateLimitedError(err error) (time.Duration, bool) {
