@@ -213,6 +213,7 @@ func (i *Invoker) recordExecuteResult(
 	})
 
 	// Update BufferedStarts with results, dropping duplicates.
+	var awaitingCompletion []*schedulespb.BufferedStart
 	for _, start := range i.GetBufferedStarts() {
 		if start.RunId != "" {
 			if _, isDuplicate := completed[start.RequestId]; isDuplicate {
@@ -232,6 +233,9 @@ func (i *Invoker) recordExecuteResult(
 			start.RunId = completedStart.GetRunId()
 			start.StartTime = completedStart.GetStartTime()
 			start.HasCallback = true
+			if start.GetCompleted() == nil {
+				awaitingCompletion = append(awaitingCompletion, start)
+			}
 		}
 		if retry, ok := retryable[start.RequestId]; ok {
 			start.Attempt++
@@ -243,6 +247,11 @@ func (i *Invoker) recordExecuteResult(
 		_, remove := startedUntracked[start.GetRequestId()]
 		return remove
 	})
+	if len(awaitingCompletion) > 0 {
+		// Fall back to describing these workflows if their callbacks never arrive.
+		scheduler := i.Scheduler.Get(ctx)
+		scheduler.armCompletionChecks(ctx, ctx.Now(scheduler), awaitingCompletion...)
+	}
 	i.getOrCreateEventLog(ctx).LogEvent(ctx,
 		fmt.Sprintf("recordExecuteResult kicked off %d starts, removed %d starts, retried %d starts",
 			newlyStarted,

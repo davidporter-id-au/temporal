@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -142,6 +143,14 @@ type faultState struct {
 	legacyQueue   []error
 	// legacyStarts records every V1 scheduler workflow start the server accepted.
 	legacyStarts []*historyservice.StartWorkflowExecutionRequest
+	// describeCalls counts DescribeWorkflowExecution RPCs.
+	describeCalls int
+	// closed records, by run ID, every workflow the driver has closed: its
+	// completion was delivered, or dropped. Describe reports from it.
+	closed map[string]closedWorkflow
+	// dropped holds the request IDs of closed workflows whose completion
+	// callback will never be delivered.
+	dropped map[string]struct{}
 	// onStarted delivers a completion for a request from inside the start RPC.
 	onStarted func(requestID string)
 }
@@ -179,20 +188,64 @@ func (f *faultState) takeAttachFault() error {
 }
 
 type describeOutcome struct {
-	status enumspb.WorkflowExecutionStatus
-	err    error
+	status    enumspb.WorkflowExecutionStatus
+	closeTime time.Time
+	err       error
 }
 
-// takeDescribeOutcome pops the next describe outcome; by default the workflow completed.
-func (f *faultState) takeDescribeOutcome() describeOutcome {
+// closedWorkflow is how and when a workflow the scheduler started ended.
+type closedWorkflow struct {
+	status enumspb.WorkflowExecutionStatus
+	at     time.Time
+}
+
+// runIDPrefix prefixes the request ID in the run ID of every workflow the start
+// stub starts.
+const runIDPrefix = "run-"
+
+// takeDescribeOutcome answers a describe of runID at the given time. A queued
+// outcome wins. Otherwise a workflow this scheduler started reports its true
+// state, and any other (one V1 started) reports that it completed just now.
+func (f *faultState) takeDescribeOutcome(runID string, now time.Time) describeOutcome {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.describeQueue) == 0 {
-		return describeOutcome{status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED}
+	f.describeCalls++
+	if len(f.describeQueue) > 0 {
+		next := f.describeQueue[0]
+		f.describeQueue = f.describeQueue[1:]
+		next.closeTime = now
+		return next
 	}
-	next := f.describeQueue[0]
-	f.describeQueue = f.describeQueue[1:]
-	return next
+	if closed, ok := f.closed[runID]; ok {
+		return describeOutcome{status: closed.status, closeTime: closed.at}
+	}
+	requestID, ok := strings.CutPrefix(runID, runIDPrefix)
+	if _, started := f.serverStarted[requestID]; !ok || !started {
+		return describeOutcome{status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, closeTime: now}
+	}
+	return describeOutcome{status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
+}
+
+// closeWorkflow records that the workflow behind requestID ended, keeping its
+// first outcome if it is closed more than once.
+func (d *Driver) closeWorkflow(requestID string, outcome completionOutcome) {
+	// A start the scheduler has not recorded yet has the run ID the start stub gave it.
+	runID := runIDPrefix + requestID
+	d.ReadScheduler(func(s *scheduler.Scheduler, ctx chasm.Context) {
+		if s.IsSentinel() {
+			return
+		}
+		for _, start := range s.Invoker.Get(ctx).GetBufferedStarts() {
+			if start.GetRequestId() == requestID && start.GetRunId() != "" {
+				runID = start.GetRunId()
+			}
+		}
+	})
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	if _, ok := d.faults.closed[runID]; !ok {
+		d.faults.closed[runID] = closedWorkflow{status: outcome.status(), at: d.Now()}
+	}
 }
 
 // startLegacyWorkflow is the history StartWorkflowExecution stub behind a V2->V1 migration.
@@ -287,10 +340,14 @@ func (d *Driver) MigrationExports() []*schedulespb.StartScheduleArgs {
 }
 
 // canCallBack reports whether the workflow behind requestID can deliver a
-// completion callback: this scheduler started it, or attached a callback to it.
+// completion callback: this scheduler started it, or attached a callback to it,
+// and its completion was not dropped.
 func (d *Driver) canCallBack(requestID string) bool {
 	d.rpcMu.Lock()
 	defer d.rpcMu.Unlock()
+	if _, dropped := d.faults.dropped[requestID]; dropped {
+		return false
+	}
 	_, started := d.faults.serverStarted[requestID]
 	_, attached := d.faults.attached[requestID]
 	return started || attached
@@ -365,6 +422,52 @@ func (o completionOutcome) completion(requestID string, closeTime time.Time) *pe
 	}
 	completion.Outcome = &persistencespb.ChasmNexusCompletion_Failure{Failure: failure}
 	return completion
+}
+
+func (o completionOutcome) status() enumspb.WorkflowExecutionStatus {
+	switch o {
+	case failedOutcome:
+		return enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
+	case canceledOutcome:
+		return enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
+	case terminatedOutcome:
+		return enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
+	case timedOutOutcome:
+		return enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
+	default:
+		return enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	}
+}
+
+// DropCompletion closes the oldest running workflow without delivering its
+// completion callback, and never will: the scheduler can only learn that it
+// ended by describing it. It returns false if no workflow is running.
+func (d *Driver) DropCompletion() bool {
+	d.T.Helper()
+	requestID := d.oldestRunningRequestID()
+	if requestID == "" {
+		return false
+	}
+	d.closeWorkflow(requestID, successOutcome)
+	d.rpcMu.Lock()
+	d.faults.dropped[requestID] = struct{}{}
+	d.rpcMu.Unlock()
+	return true
+}
+
+// DescribeCalls returns how many DescribeWorkflowExecution RPCs the scheduler has made.
+func (d *Driver) DescribeCalls() int {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	return d.faults.describeCalls
+}
+
+// completionDropped reports whether DropCompletion closed the workflow behind requestID.
+func (d *Driver) completionDropped(requestID string) bool {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	_, dropped := d.faults.dropped[requestID]
+	return dropped
 }
 
 // FailWorkflow delivers a failed completion for the oldest running workflow.

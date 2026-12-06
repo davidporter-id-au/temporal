@@ -83,6 +83,15 @@ const (
 	reasonReattachAlreadyClosed metrics.ReasonString = "already_closed"
 )
 
+// Outcomes for ScheduleCompletionCheck. A recovered check reuses the reattach
+// reasons above.
+const (
+	outcomeCheckRunning          = "running"
+	outcomeCheckAwaitingCallback = "awaiting_callback"
+	outcomeCheckRecovered        = "recovered"
+	outcomeCheckError            = "error"
+)
+
 // validateTaskHighWaterMark validates a component's lastProcessedTime against a
 // task timestamp. A task is valid if its scheduled time is after the high water mark.
 // Immediate tasks (zero scheduled time) are always valid since they execute inline.

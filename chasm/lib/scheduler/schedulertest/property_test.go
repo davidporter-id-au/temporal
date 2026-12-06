@@ -114,7 +114,7 @@ func applyRandomOp(rt *rapid.T, d *schedulertest.Driver) {
 		"pause", "unpause", "trigger", "wait", "wait",
 		"startFault", "startFault", "stopFault", "failWorkflow", "cancelWorkflow",
 		"terminateWorkflow", "timeOutWorkflow", "redeliver", "unknownCompletion",
-		"earlyCompletion", "redispatch",
+		"earlyCompletion", "redispatch", "dropCompletion",
 	}).Draw(rt, "op")
 
 	switch op {
@@ -150,6 +150,8 @@ func applyRandomOp(rt *rapid.T, d *schedulertest.Driver) {
 		d.DeliverUnknownCompletion()
 	case "earlyCompletion":
 		d.DeliverEarlyCompletion()
+	case "dropCompletion":
+		d.DropCompletion()
 	case "redispatch":
 		d.RedispatchSideEffect(rapid.IntRange(0, 1<<16).Draw(rt, "redispatchPick"))
 	case "wait":

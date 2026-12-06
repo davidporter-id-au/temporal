@@ -1902,6 +1902,10 @@ var (
 		"schedule_callback_reattach",
 		WithDescription("Outcomes of re-attaching a completion callback to an already-running action, used for migration and anti-entropy. The reason tag distinguishes a genuine attach from recorded outcomes: not_found (target gone, recorded TERMINATED) and already_closed (target closed, recorded terminal status)."),
 	)
+	ScheduleCompletionCheck = NewCounterDef(
+		"schedule_completion_check",
+		WithDescription("Outcomes of describing a workflow that a schedule still counts as running: running, awaiting_callback (closed too recently to rule out a callback in flight), recovered (closed with no callback applied, completion recorded from the describe; reason is already_closed or not_found), and error."),
+	)
 
 	// Worker Versioning
 	WorkerDeploymentLimitExceeded = NewCounterDef(

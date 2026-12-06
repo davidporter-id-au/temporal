@@ -2,7 +2,9 @@ package scheduler
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
@@ -240,4 +242,88 @@ func shouldPauseOnFailure(
 			status == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT) &&
 		pauseOnFailureEnabled &&
 		!currentlyPaused
+}
+
+// A completion check describes a workflow the schedule still counts as running.
+// Completions normally arrive as Nexus callbacks; the check is the fallback for
+// a callback that is never applied, which would otherwise leave the schedule
+// waiting on that workflow forever.
+//
+// Checks for a start run at fixed offsets from its start time: the initial
+// delay, doubling until the gap reaches the maximum, then at that gap. The
+// offsets are constants rather than configuration because a pending check task
+// is matched to its start by its scheduled time alone (see
+// isCompletionCheckDue): changing them would orphan the tasks already armed.
+const (
+	completionCheckInitialDelay = 10 * time.Minute
+	completionCheckMaxGap       = 8 * time.Hour
+	// completionCheckGracePeriod is how long after a workflow closes its
+	// callback is given to arrive. Recording the completion from a describe
+	// loses the result payload, so the callback is preferred while it may still
+	// be in flight.
+	completionCheckGracePeriod = 5 * time.Minute
+	// completionCheckTolerance absorbs the precision lost, and any small delay
+	// added, between arming a check task and reading its scheduled time back.
+	completionCheckTolerance = time.Second
+)
+
+// awaitsCompletion reports whether start is a started workflow whose completion
+// the schedule is waiting for through an attached callback.
+func awaitsCompletion(start *schedulespb.BufferedStart) bool {
+	return start.GetHasCallback() && start.GetRunId() != "" && start.GetCompleted() == nil
+}
+
+// nextCompletionCheck returns the first check time for start that is after the
+// given time.
+func nextCompletionCheck(start *schedulespb.BufferedStart, after time.Time) time.Time {
+	// Starts migrated from V1 may not carry a start time.
+	base := start.GetActualTime().AsTime()
+	if start.GetStartTime() != nil {
+		base = start.GetStartTime().AsTime()
+	}
+
+	offset := completionCheckInitialDelay
+	for !base.Add(offset).After(after) {
+		if offset >= completionCheckMaxGap {
+			gaps := after.Sub(base.Add(offset))/completionCheckMaxGap + 1
+			offset += gaps * completionCheckMaxGap
+			break
+		}
+		offset += min(offset, completionCheckMaxGap)
+	}
+	return base.Add(offset)
+}
+
+// isCompletionCheckDue reports whether a check task scheduled at the given time
+// is one of start's checks. This is what ties a task to its start: a task armed
+// for a start that has since completed matches nothing and is dropped.
+func isCompletionCheckDue(start *schedulespb.BufferedStart, scheduledTime time.Time) bool {
+	if !awaitsCompletion(start) {
+		return false
+	}
+	next := nextCompletionCheck(start, scheduledTime.Add(-completionCheckTolerance))
+	return !next.After(scheduledTime.Add(completionCheckTolerance))
+}
+
+// armCompletionChecks schedules the next completion check after the given time
+// for each start. Starts whose next checks coincide share one task.
+func (s *Scheduler) armCompletionChecks(
+	ctx chasm.MutableContext,
+	after time.Time,
+	starts ...*schedulespb.BufferedStart,
+) {
+	times := make([]time.Time, 0, len(starts))
+	for _, start := range starts {
+		times = append(times, nextCompletionCheck(start, after))
+	}
+	slices.SortFunc(times, time.Time.Compare)
+
+	var armed time.Time
+	for _, t := range times {
+		if !armed.IsZero() && t.Sub(armed) <= completionCheckTolerance {
+			continue
+		}
+		armed = t
+		ctx.AddTask(s, chasm.TaskAttributes{ScheduledTime: t}, &schedulerpb.SchedulerCallbacksTask{})
+	}
 }

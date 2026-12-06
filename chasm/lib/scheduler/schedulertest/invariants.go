@@ -154,7 +154,14 @@ func checkLedger(prev *Snapshot, cur Snapshot) []Violation {
 
 	// Terminal half: a schedule never closes while a start it buffered is
 	// still waiting for InvokerExecuteTask (temporal#13016).
-	if lost := cur.unsentStarts(); cur.Closed && len(lost) > 0 {
+	//
+	// The idle deadline does not wait for a running workflow, in V1 or V2: a
+	// schedule with no action left closes IdleTime after its last event even if
+	// starts are still buffered behind a workflow that outlives it. A dropped
+	// callback is the one way these tests keep a workflow running that long
+	// (IdleTime here is shorter than the first completion check), so a schedule
+	// that closes while still waiting on one is excused.
+	if lost := cur.unsentStarts(); cur.Closed && len(lost) > 0 && cur.LostCompletions == 0 {
 		add("ledger-lost-start",
 			"scheduler closed with %d buffered start(s) never sent to StartWorkflowExecution: %v",
 			len(lost), lost)

@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/resource"
+	"go.temporal.io/server/common/util"
 	"go.uber.org/fx"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -147,24 +148,32 @@ func NewSchedulerCallbacksTaskHandler(opts SchedulerCallbacksTaskHandlerOptions)
 	}
 }
 
-// watchResult holds the outcome of watchRunningStart for a single BufferedStart.
-// A nil completed field means the callback was successfully attached and the
-// workflow is still running.
+// watchResult holds the outcome of describing, and for watchRunningStart
+// attaching a callback to, a single BufferedStart. A nil completed field means
+// the workflow is still running.
 type watchResult struct {
 	completed *schedulespb.CompletedResult
 
-	// reason attributes how completed was arrived at, for ScheduleCallbackReattach.
+	// reason attributes how completed was arrived at, for ScheduleCallbackReattach
+	// and ScheduleCompletionCheck.
 	reason metrics.ReasonString
 }
 
+// Execute serves two purposes, told apart per start:
+//   - a start with no callback (migrated from V1) gets one attached, or is
+//     completed if its workflow already closed;
+//   - a start with a callback whose completion check falls at this task's
+//     scheduled time is described, and completed if its workflow closed without
+//     the callback being applied.
 func (r *SchedulerCallbacksTaskHandler) Execute(
 	ctx context.Context,
 	schedulerRef chasm.ComponentRef,
-	_ chasm.TaskAttributes,
+	taskAttrs chasm.TaskAttributes,
 	_ *schedulerpb.SchedulerCallbacksTask,
 ) error {
 	var scheduler *Scheduler
-	var starts []*schedulespb.BufferedStart
+	var attaching, checking []*schedulespb.BufferedStart
+	var checkEnabled bool
 	var componentRef []byte
 
 	// Read scheduler state and capture the scheduler's component ref.
@@ -175,11 +184,16 @@ func (r *SchedulerCallbacksTaskHandler) Execute(
 			scheduler = &Scheduler{
 				SchedulerState: common.CloneProto(s.SchedulerState),
 			}
+			checkEnabled = tweakablesFromContext(ctx).EnableCompletionCheck
 
 			invoker := s.Invoker.Get(ctx)
 			for _, start := range invoker.BufferedStarts {
-				if needsCallback(start) {
-					starts = append(starts, common.CloneProto(start))
+				switch {
+				case needsCallback(start):
+					attaching = append(attaching, common.CloneProto(start))
+				case isCompletionCheckDue(start, taskAttrs.ScheduledTime):
+					checking = append(checking, common.CloneProto(start))
+				default:
 				}
 			}
 
@@ -201,39 +215,105 @@ func (r *SchedulerCallbacksTaskHandler) Execute(
 	}
 
 	// Attach callbacks and check workflow status.
-	results := make(map[string]*watchResult, len(starts))
-	for _, start := range starts {
+	attached := make(map[string]*watchResult, len(attaching))
+	for _, start := range attaching {
 		result, err := r.watchRunningStart(ctx, scheduler, start, componentRef)
 		if err != nil {
 			return err
 		}
-		results[start.RequestId] = result
+		attached[start.RequestId] = result
+	}
+
+	// A failed check is not retried: the start's next check covers it, and a
+	// workflow that cannot be described must not turn into a hot retry loop.
+	checked := make(map[string]*watchResult, len(checking))
+	checkErrs := make(map[string]error)
+	if checkEnabled {
+		for _, start := range checking {
+			result, err := r.describeStart(ctx, scheduler, start)
+			if err != nil {
+				checkErrs[start.RequestId] = err
+				continue
+			}
+			checked[start.RequestId] = result
+		}
 	}
 
 	// Apply results to the invoker's BufferedStarts and fire tasks.
+	var checkOutcomes []checkOutcome
 	_, _, err = chasm.UpdateComponent(
 		ctx,
 		schedulerRef,
 		func(s *Scheduler, ctx chasm.MutableContext, _ any) (chasm.NoValue, error) {
 			generator := s.Generator.Get(ctx)
 			invoker := s.Invoker.Get(ctx)
+			now := ctx.Now(s)
+			checkOutcomes = nil
 			var completedRequestIDs []string
+			var recovered, stillAwaiting []*schedulespb.BufferedStart
 
 			for _, start := range invoker.BufferedStarts {
-				if result, ok := results[start.RequestId]; ok {
+				if result, ok := attached[start.RequestId]; ok {
 					if result.completed != nil {
 						completedRequestIDs = append(completedRequestIDs, start.RequestId)
 					} else {
 						start.HasCallback = true
+						stillAwaiting = append(stillAwaiting, start)
 					}
+					continue
+				}
+				// The callback may have been applied since the read above.
+				if !isCompletionCheckDue(start, taskAttrs.ScheduledTime) {
+					continue
+				}
+				result := checked[start.RequestId]
+				outcome, completed := resolveCompletionCheck(result, checkErrs[start.RequestId], now)
+				if !checkEnabled {
+					outcome = ""
+				}
+				if completed == nil {
+					stillAwaiting = append(stillAwaiting, start)
+				} else {
+					result.completed = completed
+					recovered = append(recovered, start)
+				}
+				if outcome != "" {
+					checkOutcomes = append(checkOutcomes, checkOutcome{outcome: outcome, result: result})
+				}
+				if err := checkErrs[start.RequestId]; err != nil {
+					ctx.Logger().Warn("failed to check whether a scheduled workflow is still running",
+						tag.WorkflowID(start.GetWorkflowId()),
+						tag.ScheduleID(s.ScheduleId),
+						tag.Error(err))
 				}
 			}
 			for _, requestID := range completedRequestIDs {
-				s.completeAction(ctx, requestID, results[requestID].completed, nil)
+				s.completeAction(ctx, requestID, attached[requestID].completed, nil)
+			}
+			for _, start := range recovered {
+				ctx.Logger().Warn("recording a workflow completion whose callback never arrived",
+					tag.WorkflowID(start.GetWorkflowId()),
+					tag.WorkflowRunID(start.GetRunId()),
+					tag.ScheduleID(s.ScheduleId))
+				s.completeAction(ctx, start.GetRequestId(), checked[start.GetRequestId()].completed, nil)
 			}
 
-			s.getOrCreateEventLog(ctx).LogEvent(ctx,
-				fmt.Sprintf("attached callbacks to %d already-running workflow(s)", len(results)))
+			// Keep watching every start that still awaits its completion.
+			s.armCompletionChecks(ctx, util.MaxTime(now, taskAttrs.ScheduledTime), stillAwaiting...)
+
+			if len(attaching) > 0 {
+				s.getOrCreateEventLog(ctx).LogEvent(ctx,
+					fmt.Sprintf("attached callbacks to %d already-running workflow(s)", len(attached)))
+			}
+			if len(recovered) > 0 {
+				s.getOrCreateEventLog(ctx).LogEvent(ctx,
+					fmt.Sprintf("recorded %d workflow completion(s) whose callback never arrived", len(recovered)))
+			}
+
+			// A check that changed nothing must not wake the other components.
+			if len(checking) > 0 && len(attaching) == 0 && len(recovered) == 0 {
+				return nil, nil
+			}
 
 			// Now that running workflow state has been refreshed, scheduler tasks can be
 			// fired.
@@ -250,7 +330,7 @@ func (r *SchedulerCallbacksTaskHandler) Execute(
 
 	// Only after the update commits, so a rolled-back re-attach isn't counted.
 	metricsHandler := newTaggedMetricsHandler(r.metricsHandler, scheduler)
-	for _, result := range results {
+	for _, result := range attached {
 		outcome := outcomeReattachAttached
 		if result.completed != nil {
 			outcome = outcomeReattachCompleted
@@ -259,8 +339,52 @@ func (r *SchedulerCallbacksTaskHandler) Execute(
 			metrics.OutcomeTag(outcome),
 			metrics.ReasonTag(result.reason))
 	}
+	for _, check := range checkOutcomes {
+		reason := reasonNone
+		if check.outcome == outcomeCheckRecovered {
+			reason = check.result.reason
+		}
+		metrics.ScheduleCompletionCheck.With(metricsHandler).Record(1,
+			metrics.OutcomeTag(check.outcome),
+			metrics.ReasonTag(reason))
+	}
 
 	return nil
+}
+
+// checkOutcome is one completion check's result, for ScheduleCompletionCheck.
+type checkOutcome struct {
+	outcome string
+	result  *watchResult
+}
+
+// resolveCompletionCheck decides what a completion check found. It returns the
+// completion to record, or nil if the start should keep waiting for its callback.
+func resolveCompletionCheck(
+	result *watchResult,
+	err error,
+	now time.Time,
+) (outcome string, completed *schedulespb.CompletedResult) {
+	switch {
+	case err != nil:
+		return outcomeCheckError, nil
+	case result == nil:
+		// Checks are disabled.
+		return "", nil
+	case result.completed == nil:
+		return outcomeCheckRunning, nil
+	case result.reason == reasonReattachNotFound:
+		// The workflow is gone, so its callback is not coming. describeStart
+		// had no close time to report; use the component's clock.
+		return outcomeCheckRecovered, &schedulespb.CompletedResult{
+			Status:    result.completed.GetStatus(),
+			CloseTime: timestamppb.New(now),
+		}
+	case now.Before(result.completed.GetCloseTime().AsTime().Add(completionCheckGracePeriod)):
+		return outcomeCheckAwaitingCallback, nil
+	default:
+		return outcomeCheckRecovered, result.completed
+	}
 }
 
 // watchRunningStart will attach a Nexus completion callback to a running
@@ -272,40 +396,9 @@ func (r *SchedulerCallbacksTaskHandler) watchRunningStart(
 	start *schedulespb.BufferedStart,
 	schedulerRef []byte,
 ) (*watchResult, error) {
-	// Describe the workflow to ensure it exists and is still running.
-	descResp, err := r.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
-		NamespaceId: scheduler.NamespaceId,
-		Request: &workflowservice.DescribeWorkflowExecutionRequest{
-			Namespace: scheduler.Namespace,
-			Execution: &commonpb.WorkflowExecution{
-				WorkflowId: start.WorkflowId,
-				RunId:      start.RunId,
-			},
-		},
-	})
-	if err != nil {
-		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			return &watchResult{
-				completed: &schedulespb.CompletedResult{
-					Status:    enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
-					CloseTime: timestamppb.Now(),
-				},
-				reason: reasonReattachNotFound,
-			}, nil
-		}
-		return nil, err
-	}
-
-	wfInfo := descResp.GetWorkflowExecutionInfo()
-	completed, err := completedResultFromWorkflowInfo(wfInfo)
-	if err != nil {
-		return nil, err
-	}
-	if completed != nil {
-		return &watchResult{
-			completed: completed,
-			reason:    reasonReattachAlreadyClosed,
-		}, nil
+	result, err := r.describeStart(ctx, scheduler, start)
+	if err != nil || result.completed != nil {
+		return result, err
 	}
 
 	// Workflow is still running. Attach a Nexus completion callback by issuing
@@ -347,17 +440,63 @@ func (r *SchedulerCallbacksTaskHandler) watchRunningStart(
 	return &watchResult{reason: reasonNone}, nil
 }
 
+// describeStart reports whether a started BufferedStart's workflow has closed.
+// A workflow that no longer exists is reported as terminated.
+func (r *SchedulerCallbacksTaskHandler) describeStart(
+	ctx context.Context,
+	scheduler *Scheduler,
+	start *schedulespb.BufferedStart,
+) (*watchResult, error) {
+	// Describe the workflow to ensure it exists and is still running.
+	descResp, err := r.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+		NamespaceId: scheduler.NamespaceId,
+		Request: &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: scheduler.Namespace,
+			Execution: &commonpb.WorkflowExecution{
+				WorkflowId: start.WorkflowId,
+				RunId:      start.RunId,
+			},
+		},
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			return &watchResult{
+				completed: &schedulespb.CompletedResult{
+					Status:    enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+					CloseTime: timestamppb.Now(),
+				},
+				reason: reasonReattachNotFound,
+			}, nil
+		}
+		return nil, err
+	}
+
+	completed, err := completedResultFromWorkflowInfo(descResp.GetWorkflowExecutionInfo())
+	if err != nil {
+		return nil, err
+	}
+	if completed != nil {
+		return &watchResult{
+			completed: completed,
+			reason:    reasonReattachAlreadyClosed,
+		}, nil
+	}
+	return &watchResult{reason: reasonNone}, nil
+}
+
 func (r *SchedulerCallbacksTaskHandler) Validate(
 	ctx chasm.Context,
 	scheduler *Scheduler,
 	taskAttrs chasm.TaskInvocation,
 	task *schedulerpb.SchedulerCallbacksTask,
 ) (bool, error) {
-	invoker := scheduler.Invoker.Get(ctx)
-	if slices.ContainsFunc(invoker.BufferedStarts, needsCallback) {
-		return true, nil
+	if scheduler.Closed {
+		return false, nil
 	}
-	return false, nil
+	invoker := scheduler.Invoker.Get(ctx)
+	return slices.ContainsFunc(invoker.BufferedStarts, func(start *schedulespb.BufferedStart) bool {
+		return needsCallback(start) || isCompletionCheckDue(start, taskAttrs.ScheduledTime)
+	}), nil
 }
 
 func needsCallback(start *schedulespb.BufferedStart) bool {

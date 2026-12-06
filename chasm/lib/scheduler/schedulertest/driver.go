@@ -241,6 +241,8 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 		serverStarted: make(map[string]struct{}),
 		lostResponses: make(map[string]struct{}),
 		attached:      make(map[string]struct{}),
+		closed:        make(map[string]closedWorkflow),
+		dropped:       make(map[string]struct{}),
 	}
 	frontend.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *workflowservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.StartWorkflowExecutionResponse, error) {
@@ -277,7 +279,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 				return nil, fault.err
 			}
 			// The server deduplicates on request ID, so a retried start reports the same run.
-			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run-" + req.GetRequestId()}, nil
+			return &workflowservice.StartWorkflowExecutionResponse{RunId: runIDPrefix + req.GetRequestId()}, nil
 		}).AnyTimes()
 	history.EXPECT().TerminateWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(context.Context, *historyservice.TerminateWorkflowExecutionRequest, ...grpc.CallOption) (*historyservice.TerminateWorkflowExecutionResponse, error) {
@@ -298,14 +300,14 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 	// The callbacks task (used for migrated running workflows) describes each
 	// running workflow. It reports it completed unless a test queued another outcome.
 	history.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ *historyservice.DescribeWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.DescribeWorkflowExecutionResponse, error) {
-			outcome := faults.takeDescribeOutcome()
+		DoAndReturn(func(_ context.Context, req *historyservice.DescribeWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.DescribeWorkflowExecutionResponse, error) {
+			outcome := faults.takeDescribeOutcome(req.GetRequest().GetExecution().GetRunId(), ts.Now())
 			if outcome.err != nil {
 				return nil, outcome.err
 			}
 			info := &workflowpb.WorkflowExecutionInfo{Status: outcome.status}
 			if outcome.status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
-				info.CloseTime = timestamppb.New(ts.Now())
+				info.CloseTime = timestamppb.New(outcome.closeTime)
 			}
 			return &historyservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: info}, nil
 		}).AnyTimes()
@@ -630,6 +632,23 @@ func (d *Driver) CompleteWorkflow() bool {
 // running workflow.
 func (d *Driver) completeOldest(outcome completionOutcome) bool {
 	d.T.Helper()
+	requestID := d.oldestRunningRequestID()
+	if requestID == "" {
+		return false
+	}
+	if err := d.deliverCompletion(requestID, outcome); err != nil {
+		d.T.Fatalf("CompleteWorkflow failed: %v", err)
+	}
+	if d.AfterStep != nil {
+		d.AfterStep(d)
+	}
+	return true
+}
+
+// oldestRunningRequestID returns the request ID of the oldest workflow the
+// schedule counts as running that can still call back, or "" if there is none.
+func (d *Driver) oldestRunningRequestID() string {
+	d.T.Helper()
 	var requestID string
 	d.ReadScheduler(func(s *scheduler.Scheduler, ctx chasm.Context) {
 		if s.Closed || s.IsSentinel() {
@@ -646,22 +665,14 @@ func (d *Driver) completeOldest(outcome completionOutcome) bool {
 		}
 		requestID = oldest.GetRequestId()
 	})
-	if requestID == "" {
-		return false
-	}
-	if err := d.deliverCompletion(requestID, outcome); err != nil {
-		d.T.Fatalf("CompleteWorkflow failed: %v", err)
-	}
-	if d.AfterStep != nil {
-		d.AfterStep(d)
-	}
-	return true
+	return requestID
 }
 
 // deliverCompletion delivers a completion callback for requestID in its own
 // transaction. It reports the scheduler's error, and nil for a closed schedule
 // or a sentinel, which take no callbacks.
 func (d *Driver) deliverCompletion(requestID string, outcome completionOutcome) error {
+	d.closeWorkflow(requestID, outcome)
 	engineCtx := chasm.NewEngineContext(context.Background(), d.Engine)
 	_, err := d.Engine.UpdateComponent(engineCtx, d.ref, func(mctx chasm.MutableContext, c chasm.Component) error {
 		s, ok := c.(*scheduler.Scheduler)
@@ -860,6 +871,9 @@ type Snapshot struct {
 	// (Attempt == -1); RunningWorkflows counts started, uncompleted workflows.
 	DeferredStarts   int
 	RunningWorkflows int
+	// LostCompletions counts the workflows still counted as running although
+	// they closed and their completion callback was dropped.
+	LostCompletions int
 }
 
 // Snapshot reads current scheduler state into a Snapshot.
@@ -909,6 +923,11 @@ func (d *Driver) Snapshot() Snapshot {
 			if inv := s.Invoker.Get(ctx); inv != nil {
 				snap.BufferedStartsCount = len(inv.GetBufferedStarts())
 				snap.addBufferedStarts(inv.GetBufferedStarts())
+				for _, start := range inv.GetBufferedStarts() {
+					if start.GetRunId() != "" && start.GetCompleted() == nil && d.completionDropped(start.GetRequestId()) {
+						snap.LostCompletions++
+					}
+				}
 				if inv.LastProcessedTime != nil {
 					snap.InvokerLPT = inv.LastProcessedTime.AsTime()
 				}

@@ -34,6 +34,12 @@ var tolerateKnownBugPatchSkipsJitteredAction = true
 // backoff to be sent before it opens its window.
 const drainRecoverySteps = 200
 
+// drainCompletionCheckWindow is how long a drain waits for completion checks to
+// notice workflows whose callback was dropped: longer than two of the widest
+// gaps between checks, so one check falling inside the callback grace period
+// still leaves another.
+const drainCompletionCheckWindow = 17 * time.Hour
+
 // DrainResult is what a Drain observed. It is the input to CheckDrained.
 type DrainResult struct {
 	// Start is the clock when the drain window opened: after the schedule was
@@ -87,6 +93,20 @@ func (d *Driver) Drain(horizon time.Duration) DrainResult {
 		if len(d.Snapshot().unsentStarts()) == 0 || !d.Step() {
 			break
 		}
+		d.settle()
+	}
+
+	// A workflow whose completion callback was dropped also blocks overlapping
+	// actions, until a completion check notices it closed. Give the checks the
+	// longest they can take; one that never notices surfaces as
+	// drain-phantom-running.
+	recoverBy := d.Now().Add(drainCompletionCheckWindow)
+	for range drainMaxSteps {
+		next, ok := d.nextFireTime()
+		if d.Snapshot().LostCompletions == 0 || !ok || next.After(recoverBy) {
+			break
+		}
+		d.Step()
 		d.settle()
 	}
 
@@ -231,18 +251,29 @@ func CheckDrained(res DrainResult) []Violation {
 
 	// (1) Nothing left unsent: with no workflow running and every task
 	// dispatched, a start still in the buffer has nothing left to wait for.
-	if stranded := after.unsentStarts(); len(stranded) > 0 {
+	// A schedule that idled out still waiting on a dropped callback is excused,
+	// as in ledger-lost-start.
+	closedWaiting := after.Closed && after.LostCompletions > 0
+	if stranded := after.unsentStarts(); len(stranded) > 0 && !closedWaiting {
 		add("drain-stranded-start",
 			"%d buffered start(s) were never sent although nothing is running and no task is overdue "+
 				"(deferred=%d closed=%v): %v",
 			len(stranded), after.DeferredStarts, after.Closed, stranded)
 	}
 
-	// (2) Every delivered completion was recorded.
-	if after.RunningWorkflows > 0 {
+	// (2) Every completion was recorded: the delivered ones from their
+	// callbacks, the dropped ones by a completion check. A schedule that closed
+	// first is excused the dropped ones: it idles out IdleTime after its last
+	// action whether or not that action is still running, and the tests' short
+	// IdleTime can end before the first check is due.
+	running := after.RunningWorkflows
+	if after.Closed {
+		running -= after.LostCompletions
+	}
+	if running > 0 {
 		add("drain-phantom-running",
-			"%d workflow(s) still counted as running after every completion was delivered",
-			after.RunningWorkflows)
+			"%d workflow(s) still counted as running after every completion was delivered or had time to be checked for (%d with a dropped callback)",
+			running, after.LostCompletions)
 	}
 
 	// (2a) The customer-visible action count matches the workflows that started.

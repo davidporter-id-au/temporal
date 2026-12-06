@@ -19,6 +19,7 @@ type (
 		MaxActionsPerExecution            int           // Limits the number of actions (startWorkflow, terminate/cancel) taken by ExecuteTask in a single iteration
 		EnableGeneratorJitterFix          bool          // Preserve pending jittered actions across empty generator wakeups; disable to restore the legacy cursor behavior.
 		EnablePendingStartIdleFix         bool          // Count pending starts as activity when calculating idle expiration. Disabling does not rewind persisted LastEventTime.
+		EnableCompletionCheck             bool          // Periodically describe workflows a schedule still counts as running, to record a completion whose callback never arrived. Disabling keeps the check timers but skips the describe.
 		EnableVersioningOverride          bool          // Whether to forward versioning overrides to started workflows
 		IdleTime                          time.Duration // How long to keep schedules after they're done
 		EventLogMaxEntries                int           // Maximum EventLog entries retained per component; the earliest entries are dropped beyond this.
@@ -97,6 +98,7 @@ var (
 		EnableVersioningOverride:          true,
 		EnableGeneratorJitterFix:          true,
 		EnablePendingStartIdleFix:         true,
+		EnableCompletionCheck:             true,
 		IdleTime:                          7 * 24 * time.Hour,
 		EventLogMaxEntries:                30,
 		EventLogMaxMessageLen:             1000,

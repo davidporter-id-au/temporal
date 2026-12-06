@@ -250,3 +250,110 @@ func TestFaults_DetectsStartNeverRecorded(t *testing.T) {
 	require.True(t, quiescent)
 	require.Equal(t, []string{"ledger-lost-start"}, uniq(violationNames(*violations)))
 }
+
+// stepUntil runs the schedule until its clock reaches t.
+func stepUntil(d *schedulertest.Driver, t time.Time) {
+	for d.Now().Before(t) && d.Step() {
+	}
+}
+
+// A workflow closes and its completion callback never arrives. The schedule
+// must notice by describing the workflow, rather than wait on it forever.
+func TestFaults_DroppedCompletionIsRecovered(t *testing.T) {
+	for _, policy := range []enumspb.ScheduleOverlapPolicy{
+		enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+		enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,
+		enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL,
+	} {
+		t.Run(policy.String(), func(t *testing.T) {
+			d, violations := newFaultDriver(t, func(s *schedulepb.Schedule) {
+				s.Policies.OverlapPolicy = policy
+			})
+			d.Step()
+			require.Equal(t, 1, d.Snapshot().RunningWorkflows)
+			require.True(t, d.DropCompletion())
+
+			// The workflow started at 00:01, so its first check is at 00:11.
+			stepUntil(d, faultStart.Add(10*time.Minute))
+			snap := d.Snapshot()
+			require.Equal(t, 1, snap.LostCompletions, "nothing has told the schedule yet")
+			require.Len(t, snap.StartedWorkflowIDs, 1, "later actions wait behind the workflow")
+			require.Zero(t, d.DescribeCalls())
+
+			stepUntil(d, faultStart.Add(12*time.Minute))
+			snap = d.Snapshot()
+			require.Zero(t, snap.LostCompletions, "the check recorded the completion")
+			require.Equal(t, 1, d.DescribeCalls())
+			require.Greater(t, len(snap.StartedWorkflowIDs), 1, "the schedule is running actions again")
+
+			requireDrainsClean(t, d, violations)
+		})
+	}
+}
+
+// A workflow that closed moments ago may still deliver its callback, which
+// carries the result a describe cannot. The check leaves it for the next one.
+func TestFaults_CompletionCheckWaitsOutTheCallbackGracePeriod(t *testing.T) {
+	d, violations := newFaultDriver(t, nil)
+	d.Step()
+	stepUntil(d, faultStart.Add(10*time.Minute))
+	require.True(t, d.DropCompletion())
+
+	stepUntil(d, faultStart.Add(12*time.Minute))
+	require.Equal(t, 1, d.DescribeCalls(), "checked at 00:11, a minute after the workflow closed")
+	require.Equal(t, 1, d.Snapshot().LostCompletions, "too soon to rule out a callback in flight")
+
+	stepUntil(d, faultStart.Add(22*time.Minute))
+	require.Equal(t, 2, d.DescribeCalls(), "checked again at 00:21")
+	require.Zero(t, d.Snapshot().LostCompletions)
+
+	requireDrainsClean(t, d, violations)
+}
+
+// A healthy long-running workflow costs a describe at doubling intervals, not
+// one per action it blocks.
+func TestFaults_RunningWorkflowIsCheckedWithBackoff(t *testing.T) {
+	d, violations := newFaultDriver(t, nil)
+	d.Step()
+
+	// Started at 00:01; checks fall 10, 20, 40, 80, 160, 320, 640 and 1120
+	// minutes later. The next would be at 1600.
+	stepUntil(d, faultStart.Add(time.Minute+24*time.Hour))
+	require.Equal(t, 8, d.DescribeCalls())
+	snap := d.Snapshot()
+	require.Equal(t, 1, snap.RunningWorkflows)
+	require.Len(t, snap.StartedWorkflowIDs, 1)
+	require.Empty(t, *violations)
+}
+
+// Turning the checks off stops the describes but not the timers, so turning
+// them back on covers workflows that were already running.
+func TestFaults_CompletionCheckKillSwitch(t *testing.T) {
+	enabled := false
+	cfg := schedulertest.DefaultConfig()
+	cfg.Tweakables = func(string) scheduler.Tweakables {
+		tweakables := scheduler.DefaultTweakables
+		tweakables.EnableCompletionCheck = enabled
+		return tweakables
+	}
+	violations := new([]schedulertest.Violation)
+	d := schedulertest.NewDriver(t,
+		schedulertest.WithStartTime(faultStart),
+		schedulertest.WithSchedule(schedulertest.DefaultSchedule()),
+		schedulertest.WithConfig(cfg),
+		schedulertest.WithAfterStep(collectViolations(violations)),
+	)
+	d.Step()
+	require.True(t, d.DropCompletion())
+
+	stepUntil(d, faultStart.Add(45*time.Minute))
+	require.Zero(t, d.DescribeCalls())
+	require.Equal(t, 1, d.Snapshot().LostCompletions)
+
+	// The next check after 00:45 is 80 minutes after the 00:01 start.
+	enabled = true
+	stepUntil(d, faultStart.Add(82*time.Minute))
+	require.Equal(t, 1, d.DescribeCalls())
+	require.Zero(t, d.Snapshot().LostCompletions)
+	require.Empty(t, *violations)
+}
