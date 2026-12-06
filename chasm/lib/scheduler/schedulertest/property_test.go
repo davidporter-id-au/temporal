@@ -31,7 +31,7 @@ func TestSchedulerProperties(t *testing.T) {
 			schedulertest.WithMaxSideEffectLag(idle/2),
 			schedulertest.WithMaxRunDuration(idle/2),
 		)
-		hook := checkInvariantsIgnoringKnownBugs(rt)
+		hook := schedulertest.CheckInvariantsHook(rt)
 		d.AfterStep = hook
 
 		hook(d)
@@ -41,7 +41,7 @@ func TestSchedulerProperties(t *testing.T) {
 			// Bias toward stepping; pure steps let InvokerExecuteTask lag behind generator and idle tasks.
 			op := rapid.SampledFrom([]string{
 				"step", "step", "pure", "pure", "sideEffect", "complete",
-				"pause", "unpause", "trigger",
+				"pause", "unpause", "trigger", "wait", "wait",
 			}).Draw(rt, "op")
 
 			switch op {
@@ -59,11 +59,26 @@ func TestSchedulerProperties(t *testing.T) {
 				_ = d.Unpause()
 			case "trigger":
 				_ = d.TriggerImmediately()
+			case "wait":
+				// Lands the next external event between two task fire times.
+				d.Wait(time.Duration(rapid.IntRange(1, 600).Draw(rt, "waitSec")) * time.Second)
 			default:
 				rt.Fatalf("unhandled op %q", op)
 			}
 		}
+
+		res := d.Drain(drainHorizon(sched, idle))
+		for _, v := range schedulertest.CheckDrained(res) {
+			rt.Fatalf("scheduler liveness violation after drain (%s -> %s): %s",
+				res.Start.Format("2006-01-02T15:04:05"), res.End.Format("2006-01-02T15:04:05"), v)
+		}
 	})
+}
+
+// Long enough for the spec to demand several actions, and for an exhausted schedule to idle-close.
+func drainHorizon(sched *schedulepb.Schedule, idle time.Duration) time.Duration {
+	interval := sched.GetSpec().GetInterval()[0].GetInterval().AsDuration()
+	return max(3*interval+sched.GetSpec().GetJitter().AsDuration(), 2*idle) + time.Minute
 }
 
 func drawSchedule(rt *rapid.T, start time.Time, idle time.Duration) *schedulepb.Schedule {
@@ -112,22 +127,4 @@ func drawSchedule(rt *rapid.T, start time.Time, idle time.Duration) *schedulepb.
 	}
 
 	return s
-}
-
-// Ignores TestLedger_DeferredStartsStrandedByPausedCompletion; delete once that bug is fixed.
-func checkInvariantsIgnoringKnownBugs(rt *rapid.T) func(*schedulertest.Driver) {
-	var prev *schedulertest.Snapshot
-	return func(d *schedulertest.Driver) {
-		rt.Helper()
-		cur := d.Snapshot()
-		for _, v := range schedulertest.CheckInvariants(prev, cur) {
-			if v.Name == "ledger-lost-start" && cur.RunningWorkflows == 0 &&
-				cur.DeferredStarts == len(cur.PendingStarts) {
-				continue
-			}
-			rt.Fatalf("scheduler invariant violation at step (now=%s): %s",
-				cur.Now.Format("2006-01-02T15:04:05"), v)
-		}
-		prev = &cur
-	}
 }

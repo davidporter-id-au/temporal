@@ -86,6 +86,10 @@ type Driver struct {
 	// metricsCapture the scheduler's metrics; together they back the start ledger.
 	startRequests  map[string]struct{}
 	metricsCapture *metricstest.Capture
+	// startedWorkflowIDs records the WorkflowId of every StartWorkflowExecution
+	// RPC that succeeded. The ID embeds the nominal time, so the drain oracle can
+	// compare it against the action times the spec demands.
+	startedWorkflowIDs map[string]struct{}
 	// rpcMu guards actionRPCs and startRequests: InvokerExecuteTask issues
 	// starts from concurrent goroutines.
 	rpcMu *sync.Mutex
@@ -212,6 +216,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 	// ExecuteTask takes (the action-budget invariant).
 	actionRPCs := new(int)
 	startRequests := make(map[string]struct{})
+	startedWorkflowIDs := make(map[string]struct{})
 	rpcMu := &sync.Mutex{}
 	countAction := func() {
 		rpcMu.Lock()
@@ -225,6 +230,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 			countAction()
 			rpcMu.Lock()
 			startRequests[req.GetRequestId()] = struct{}{}
+			startedWorkflowIDs[req.GetWorkflowId()] = struct{}{}
 			rpcMu.Unlock()
 			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run-id"}, nil
 		}).AnyTimes()
@@ -276,6 +282,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 		dispatchedSideEffects: make(map[*tasks.ChasmTask]struct{}),
 		actionRPCs:            actionRPCs,
 		startRequests:         startRequests,
+		startedWorkflowIDs:    startedWorkflowIDs,
 		rpcMu:                 rpcMu,
 		metricsCapture:        capture,
 		maxSideEffectLag:      cfg.maxLag,
@@ -523,6 +530,25 @@ func (d *Driver) advanceTo(t time.Time) {
 	}
 }
 
+// Wait moves the clock forward by up to dur without firing anything, stopping
+// short of the next pending task so that no task becomes late. It lets a test
+// deliver an external event (a patch, a completion) between two task fire
+// times rather than only at the instants the scheduler itself wakes up. It
+// returns how far the clock actually moved.
+func (d *Driver) Wait(dur time.Duration) time.Duration {
+	d.T.Helper()
+	from := d.Now()
+	target := from.Add(dur)
+	if next, ok := d.nextFireTime(); ok && !next.After(target) {
+		target = next.Add(-time.Millisecond)
+	}
+	if !target.After(from) {
+		return 0
+	}
+	d.advanceTo(target)
+	return d.Now().Sub(from)
+}
+
 // oldestRunningStartTime returns the StartTime of the oldest started workflow
 // that hasn't completed.
 func (d *Driver) oldestRunningStartTime() (time.Time, bool) {
@@ -737,8 +763,13 @@ type Snapshot struct {
 	// metric for missed-catchup and paused/limited drops).
 	PendingStarts  map[string]struct{}
 	StartRequested map[string]struct{}
-	OverlapSkipped int64
-	DroppedStarts  int64
+	// StartedWorkflowIDs holds the WorkflowId of every successful start RPC.
+	StartedWorkflowIDs map[string]struct{}
+	// LimitedActions and RemainingActions mirror Schedule.State.
+	LimitedActions   bool
+	RemainingActions int64
+	OverlapSkipped   int64
+	DroppedStarts    int64
 	// Migrating is true once the schedule hands off to a V1 workflow, which
 	// takes its buffered starts with it.
 	Migrating bool
@@ -760,12 +791,15 @@ func (d *Driver) Snapshot() Snapshot {
 		MaxActionsPerExecution: tweakables.MaxActionsPerExecution,
 		PendingStarts:          make(map[string]struct{}),
 		StartRequested:         d.startRequestsCopy(),
+		StartedWorkflowIDs:     d.startedWorkflowIDsCopy(),
 		DroppedStarts:          d.droppedStarts(),
 	}
 	d.ReadScheduler(func(s *scheduler.Scheduler, ctx chasm.Context) {
 		snap.Closed = s.Closed
 		snap.IsSentinel = s.IsSentinel()
 		snap.Paused = s.Schedule.GetState().GetPaused()
+		snap.LimitedActions = s.Schedule.GetState().GetLimitedActions()
+		snap.RemainingActions = s.Schedule.GetState().GetRemainingActions()
 		snap.BackfillerCount = len(s.Backfillers)
 		snap.OverlapSkipped = s.Info.GetOverlapSkipped()
 		snap.Migrating = s.GetWorkflowMigration() != nil
@@ -829,4 +863,10 @@ func (d *Driver) startRequestsCopy() map[string]struct{} {
 	d.rpcMu.Lock()
 	defer d.rpcMu.Unlock()
 	return maps.Clone(d.startRequests)
+}
+
+func (d *Driver) startedWorkflowIDsCopy() map[string]struct{} {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	return maps.Clone(d.startedWorkflowIDs)
 }

@@ -161,8 +161,6 @@ func uniq(names []string) []string {
 
 // A completion while paused re-defers the remaining starts with nothing running, so nothing re-enables them.
 func TestLedger_DeferredStartsStrandedByPausedCompletion(t *testing.T) {
-	t.Skip("known bug: deferred starts stranded after a completion while paused")
-
 	const idle = time.Hour
 	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	s := schedulertest.DefaultSchedule()
