@@ -2,8 +2,6 @@ package schedulertest
 
 import (
 	"fmt"
-	"maps"
-	"slices"
 	"time"
 
 	schedulepb "go.temporal.io/api/schedule/v1"
@@ -32,10 +30,15 @@ const drainMaxSteps = 20000
 // this once it passes.
 var tolerateKnownBugPatchSkipsJitteredAction = true
 
+// drainRecoverySteps bounds how long a drain waits for starts already in retry
+// backoff to be sent before it opens its window.
+const drainRecoverySteps = 200
+
 // DrainResult is what a Drain observed. It is the input to CheckDrained.
 type DrainResult struct {
 	// Start is the clock when the drain window opened: after the schedule was
-	// unpaused and everything already runnable had settled. End is Start plus
+	// unpaused, everything already runnable had settled, and starts in retry
+	// backoff had been sent. End is Start plus
 	// the horizon.
 	Start, End time.Time
 	// Before and After are the settled states at the two ends of the window.
@@ -54,8 +57,8 @@ type DrainResult struct {
 
 // Drain is the liveness epilogue for a test that drove the schedule through an
 // arbitrary history. It removes every legitimate reason for the schedule not to
-// make progress (it unpauses, completes every running workflow as soon as it
-// starts, and dispatches every task on time) and then runs the schedule for
+// make progress (it clears injected faults, unpauses, completes every running
+// workflow as soon as it starts, and dispatches every task on time) and then runs the schedule for
 // horizon. A schedule that still holds an unsent start, still counts a workflow
 // as running, or misses an action its spec demands in that window is stuck.
 //
@@ -66,6 +69,8 @@ type DrainResult struct {
 func (d *Driver) Drain(horizon time.Duration) DrainResult {
 	d.T.Helper()
 
+	d.ClearFaults()
+
 	// Only a paused schedule is patched: a patch is itself an event the schedule
 	// has to survive, and the drain must not add one of its own.
 	wasPaused := d.Snapshot().Paused
@@ -74,6 +79,16 @@ func (d *Driver) Drain(horizon time.Duration) DrainResult {
 		_ = d.Unpause()
 	}
 	d.settle()
+
+	// A start left in retry backoff still blocks overlapping actions, so let the
+	// backlog clear before holding the schedule to its spec. A backlog that
+	// never clears surfaces as drain-stranded-start.
+	for range drainRecoverySteps {
+		if len(d.Snapshot().unsentStarts()) == 0 || !d.Step() {
+			break
+		}
+		d.settle()
+	}
 
 	res := DrainResult{
 		Start:    d.Now(),
@@ -216,12 +231,11 @@ func CheckDrained(res DrainResult) []Violation {
 
 	// (1) Nothing left unsent: with no workflow running and every task
 	// dispatched, a start still in the buffer has nothing left to wait for.
-	if len(after.PendingStarts) > 0 {
+	if stranded := after.unsentStarts(); len(stranded) > 0 {
 		add("drain-stranded-start",
 			"%d buffered start(s) were never sent although nothing is running and no task is overdue "+
 				"(deferred=%d closed=%v): %v",
-			len(after.PendingStarts), after.DeferredStarts, after.Closed,
-			slices.Sorted(maps.Keys(after.PendingStarts)))
+			len(stranded), after.DeferredStarts, after.Closed, stranded)
 	}
 
 	// (2) Every delivered completion was recorded.
@@ -229,6 +243,19 @@ func CheckDrained(res DrainResult) []Violation {
 		add("drain-phantom-running",
 			"%d workflow(s) still counted as running after every completion was delivered",
 			after.RunningWorkflows)
+	}
+
+	// (2a) The customer-visible action count matches the workflows that started.
+	// It never exceeds them. It may trail them only by starts whose response was
+	// lost: the scheduler was told those failed, and may have given up on them.
+	counted := after.ActionCount
+	if tolerateKnownBugUnrecordedCompletion {
+		counted += int64(len(after.UnrecordedCompletions))
+	}
+	if after.ActionCount > after.ServerStarted || counted < after.ServerStarted-after.LostResponses {
+		add("drain-action-count",
+			"Info.ActionCount is %d but %d workflow(s) were started (%d with a lost response, %d completed before their start was recorded)",
+			after.ActionCount, after.ServerStarted, after.LostResponses, len(after.UnrecordedCompletions))
 	}
 
 	// (3) The schedule did its job: every action the spec demands inside the

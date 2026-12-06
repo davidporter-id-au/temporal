@@ -2,22 +2,18 @@ package schedulertest
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"sync"
 	"testing"
 	"time"
 
-	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
-	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
-	persistencespb "go.temporal.io/server/api/persistence/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
@@ -72,6 +68,10 @@ type Driver struct {
 	// dispatchedSideEffects tracks physical side-effect tasks already executed,
 	// keyed by pointer identity, since MockNodeBackend accumulates tasks append-only.
 	dispatchedSideEffects map[*tasks.ChasmTask]struct{}
+	// dispatchedOrder lists the same tasks in dispatch order, for RedispatchSideEffect.
+	dispatchedOrder []*tasks.ChasmTask
+	// completeMu serializes completions delivered from inside concurrent start RPCs.
+	completeMu sync.Mutex
 
 	// actionRPCs points at the running count of action RPCs (StartWorkflowExecution
 	// + TerminateWorkflowExecution + RequestCancelWorkflowExecution) made through
@@ -90,6 +90,8 @@ type Driver struct {
 	// RPC that succeeded. The ID embeds the nominal time, so the drain oracle can
 	// compare it against the action times the spec demands.
 	startedWorkflowIDs map[string]struct{}
+	// faults holds the injected RPC faults the mock clients consume.
+	faults *faultState
 	// rpcMu guards actionRPCs and startRequests: InvokerExecuteTask issues
 	// starts from concurrent goroutines.
 	rpcMu *sync.Mutex
@@ -224,24 +226,53 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 		*actionRPCs++
 	}
 
-	// Default happy-path stubs; tests can layer more specific expectations.
+	// Default happy-path stubs; faults injected through the Driver change what
+	// they return.
+	faults := &faultState{
+		serverStarted: make(map[string]struct{}),
+		lostResponses: make(map[string]struct{}),
+	}
 	frontend.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *workflowservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.StartWorkflowExecutionResponse, error) {
 			countAction()
 			rpcMu.Lock()
 			startRequests[req.GetRequestId()] = struct{}{}
+			fault := faults.takeStartFault()
+			if !fault.startsWorkflow() {
+				rpcMu.Unlock()
+				return nil, fault.err
+			}
 			startedWorkflowIDs[req.GetWorkflowId()] = struct{}{}
+			faults.serverStarted[req.GetRequestId()] = struct{}{}
+			completeFirst := faults.onStarted
 			rpcMu.Unlock()
-			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run-id"}, nil
+
+			if fault.kind == startFaultCompletesFirst && completeFirst != nil {
+				completeFirst(req.GetRequestId())
+			}
+			if fault.kind == startFaultLostResponse {
+				rpcMu.Lock()
+				faults.lostResponses[req.GetRequestId()] = struct{}{}
+				rpcMu.Unlock()
+				return nil, fault.err
+			}
+			// The server deduplicates on request ID, so a retried start reports the same run.
+			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run-" + req.GetRequestId()}, nil
 		}).AnyTimes()
 	history.EXPECT().TerminateWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(context.Context, *historyservice.TerminateWorkflowExecutionRequest, ...grpc.CallOption) (*historyservice.TerminateWorkflowExecutionResponse, error) {
 			countAction()
+			if err := faults.takeStopFault(); err != nil {
+				return nil, err
+			}
 			return &historyservice.TerminateWorkflowExecutionResponse{}, nil
 		}).AnyTimes()
 	history.EXPECT().RequestCancelWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(context.Context, *historyservice.RequestCancelWorkflowExecutionRequest, ...grpc.CallOption) (*historyservice.RequestCancelWorkflowExecutionResponse, error) {
 			countAction()
+			if err := faults.takeStopFault(); err != nil {
+				return nil, err
+			}
 			return &historyservice.RequestCancelWorkflowExecutionResponse{}, nil
 		}).AnyTimes()
 	// The callbacks task (used for migrated running workflows) describes each
@@ -283,12 +314,15 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 		actionRPCs:            actionRPCs,
 		startRequests:         startRequests,
 		startedWorkflowIDs:    startedWorkflowIDs,
+		faults:                faults,
 		rpcMu:                 rpcMu,
 		metricsCapture:        capture,
 		maxSideEffectLag:      cfg.maxLag,
 		maxRunDuration:        cfg.maxRun,
 		AfterStep:             cfg.afterStep,
 	}
+	faults.mu = rpcMu
+	faults.onStarted = d.completeDuringStart
 	return d, cfg
 }
 
@@ -476,37 +510,15 @@ func (d *Driver) StepSideEffect() bool {
 	}
 
 	d.dispatchedSideEffects[next] = struct{}{}
-	actionsBefore := d.actionCount()
-	execErr := d.node().ExecuteSideEffectTask(
-		chasm.NewEngineContext(context.Background(), d.Engine),
-		d.execKey,
-		next,
-		func(chasm.NodeBackend, chasm.Context, chasm.Component) error { return nil },
-	)
-	if execErr != nil {
-		// A NotFound means the logical task was superseded/removed before
-		// dispatch (the backend accumulates physical tasks append-only, so a
-		// stale one can linger). Production drops these; so do we.
-		if _, ok := errors.AsType[*serviceerror.NotFound](execErr); !ok {
-			d.T.Fatalf("ExecuteSideEffectTask failed: %v", execErr)
-		}
-	}
-	// Track the most actions any single side-effect task (i.e. one
-	// InvokerExecuteTask) took, for the action-budget invariant.
-	if taken := d.actionCount() - actionsBefore; taken > d.maxActionsObserved {
-		d.maxActionsObserved = taken
-	}
-	if err := d.Engine.CloseTransaction(context.Background(), d.ref); err != nil {
-		d.T.Fatalf("CloseTransaction after side-effect task failed: %v", err)
-	}
-	if d.AfterStep != nil {
-		d.AfterStep(d)
-	}
+	d.dispatchedOrder = append(d.dispatchedOrder, next)
+	d.executeSideEffect(next)
 	return true
 }
 
-// advanceTo moves the clock to t, never backward, first completing any
-// workflow that would exceed maxRunDuration on the way.
+// advanceTo moves the clock toward t, never backward, first completing any
+// workflow that would exceed maxRunDuration on the way. A completion can arm
+// tasks that are due before t (a buffer pass, a retry); the clock then stops at
+// the earliest of them rather than jumping over it, so no task is made late.
 func (d *Driver) advanceTo(t time.Time) {
 	for d.maxRunDuration > 0 {
 		startTime, ok := d.oldestRunningStartTime()
@@ -523,6 +535,9 @@ func (d *Driver) advanceTo(t time.Time) {
 		d.CompleteWorkflow()
 		// The completion may ready a deferred start; don't skip its execute task.
 		for d.StepSideEffect() {
+		}
+		if next, have := d.nextFireTime(); have && next.Before(t) {
+			t = next
 		}
 	}
 	if t.After(d.Now()) {
@@ -575,7 +590,45 @@ func (d *Driver) oldestRunningStartTime() (time.Time, bool) {
 // if no workflow is running.
 func (d *Driver) CompleteWorkflow() bool {
 	d.T.Helper()
-	completed := false
+	return d.completeOldest(successOutcome)
+}
+
+// completeOldest delivers a completion with the given outcome for the oldest
+// running workflow.
+func (d *Driver) completeOldest(outcome completionOutcome) bool {
+	d.T.Helper()
+	var requestID string
+	d.ReadScheduler(func(s *scheduler.Scheduler, ctx chasm.Context) {
+		if s.Closed || s.IsSentinel() {
+			return
+		}
+		var oldest *schedulespb.BufferedStart
+		for _, start := range s.Invoker.Get(ctx).GetBufferedStarts() {
+			if start.GetRunId() == "" || start.GetCompleted() != nil {
+				continue
+			}
+			if oldest == nil || start.GetStartTime().AsTime().Before(oldest.GetStartTime().AsTime()) {
+				oldest = start
+			}
+		}
+		requestID = oldest.GetRequestId()
+	})
+	if requestID == "" {
+		return false
+	}
+	if err := d.deliverCompletion(requestID, outcome); err != nil {
+		d.T.Fatalf("CompleteWorkflow failed: %v", err)
+	}
+	if d.AfterStep != nil {
+		d.AfterStep(d)
+	}
+	return true
+}
+
+// deliverCompletion delivers a completion callback for requestID in its own
+// transaction. It reports the scheduler's error, and nil for a closed schedule
+// or a sentinel, which take no callbacks.
+func (d *Driver) deliverCompletion(requestID string, outcome completionOutcome) error {
 	engineCtx := chasm.NewEngineContext(context.Background(), d.Engine)
 	_, err := d.Engine.UpdateComponent(engineCtx, d.ref, func(mctx chasm.MutableContext, c chasm.Component) error {
 		s, ok := c.(*scheduler.Scheduler)
@@ -585,32 +638,9 @@ func (d *Driver) CompleteWorkflow() bool {
 		if s.Closed || s.IsSentinel() {
 			return nil
 		}
-		var oldest *schedulespb.BufferedStart
-		for _, start := range s.Invoker.Get(mctx).GetBufferedStarts() {
-			if start.GetRunId() == "" || start.GetCompleted() != nil {
-				continue
-			}
-			if oldest == nil || start.GetStartTime().AsTime().Before(oldest.GetStartTime().AsTime()) {
-				oldest = start
-			}
-		}
-		if oldest == nil {
-			return nil
-		}
-		completed = true
-		return s.HandleNexusCompletion(mctx, &persistencespb.ChasmNexusCompletion{
-			RequestId: oldest.GetRequestId(),
-			Outcome:   &persistencespb.ChasmNexusCompletion_Success{Success: &commonpb.Payload{}},
-			CloseTime: timestamppb.New(d.Now()),
-		})
+		return s.HandleNexusCompletion(mctx, outcome.completion(requestID, d.Now()))
 	})
-	if err != nil {
-		d.T.Fatalf("CompleteWorkflow failed: %v", err)
-	}
-	if completed && d.AfterStep != nil {
-		d.AfterStep(d)
-	}
-	return completed
+	return err
 }
 
 // firePureTasks fires every pure task due at the current time and commits.
@@ -756,13 +786,27 @@ type Snapshot struct {
 	MaxActionsObserved     int
 	MaxActionsPerExecution int
 
+	// ReplacesPendingStarts is true under CANCEL_OTHER and TERMINATE_OTHER, where
+	// a newer start replaces an older one that has not been sent yet.
+	ReplacesPendingStarts bool
+	// ActionCount mirrors Info.ActionCount, the customer-visible count of actions taken.
+	// ServerStarted is the number of distinct starts the server accepted.
+	// LostResponses is how many of those the scheduler was told had failed.
+	ActionCount   int64
+	ServerStarted int64
+	LostResponses int64
+
 	// Start ledger inputs. PendingStarts are buffered starts with no RunId yet.
 	// StartRequested holds every RequestId sent to StartWorkflowExecution.
 	// OverlapSkipped and DroppedStarts count the starts the scheduler discarded
 	// on purpose (Info.OverlapSkipped, and the ScheduleBufferedStartDropped
 	// metric for missed-catchup and paused/limited drops).
-	PendingStarts  map[string]struct{}
-	StartRequested map[string]struct{}
+	PendingStarts map[string]struct{}
+	// UnrecordedCompletions are the pending starts whose workflow ran and
+	// completed before the scheduler recorded the start: Completed is set but
+	// RunId is not. The server accepted the start and the response was lost.
+	UnrecordedCompletions map[string]struct{}
+	StartRequested        map[string]struct{}
 	// StartedWorkflowIDs holds the WorkflowId of every successful start RPC.
 	StartedWorkflowIDs map[string]struct{}
 	// LimitedActions and RemainingActions mirror Schedule.State.
@@ -790,9 +834,12 @@ func (d *Driver) Snapshot() Snapshot {
 		MaxActionsObserved:     d.maxActionsObserved,
 		MaxActionsPerExecution: tweakables.MaxActionsPerExecution,
 		PendingStarts:          make(map[string]struct{}),
+		UnrecordedCompletions:  make(map[string]struct{}),
 		StartRequested:         d.startRequestsCopy(),
 		StartedWorkflowIDs:     d.startedWorkflowIDsCopy(),
 		DroppedStarts:          d.droppedStarts(),
+		ServerStarted:          d.serverStartedCount(),
+		LostResponses:          d.lostResponseCount(),
 	}
 	d.ReadScheduler(func(s *scheduler.Scheduler, ctx chasm.Context) {
 		snap.Closed = s.Closed
@@ -802,6 +849,12 @@ func (d *Driver) Snapshot() Snapshot {
 		snap.RemainingActions = s.Schedule.GetState().GetRemainingActions()
 		snap.BackfillerCount = len(s.Backfillers)
 		snap.OverlapSkipped = s.Info.GetOverlapSkipped()
+		snap.ActionCount = s.Info.GetActionCount()
+		switch s.Schedule.GetPolicies().GetOverlapPolicy() {
+		case enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER:
+			snap.ReplacesPendingStarts = true
+		default:
+		}
 		snap.Migrating = s.GetWorkflowMigration() != nil
 		// Mirror Scheduler.isHeldOpen() from public state.
 		snap.IsHeldOpen = !snap.IsSentinel && (snap.Paused || snap.BackfillerCount > 0)
@@ -832,6 +885,9 @@ func (snap *Snapshot) addBufferedStarts(starts []*schedulespb.BufferedStart) {
 		switch {
 		case start.GetRunId() == "":
 			snap.PendingStarts[start.GetRequestId()] = struct{}{}
+			if start.GetCompleted() != nil {
+				snap.UnrecordedCompletions[start.GetRequestId()] = struct{}{}
+			}
 			if start.GetAttempt() == -1 {
 				snap.DeferredStarts++
 			}
@@ -869,4 +925,16 @@ func (d *Driver) startedWorkflowIDsCopy() map[string]struct{} {
 	d.rpcMu.Lock()
 	defer d.rpcMu.Unlock()
 	return maps.Clone(d.startedWorkflowIDs)
+}
+
+func (d *Driver) serverStartedCount() int64 {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	return int64(len(d.faults.serverStarted))
+}
+
+func (d *Driver) lostResponseCount() int64 {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	return int64(len(d.faults.lostResponses))
 }

@@ -42,6 +42,9 @@ func TestSchedulerProperties(t *testing.T) {
 			op := rapid.SampledFrom([]string{
 				"step", "step", "pure", "pure", "sideEffect", "complete",
 				"pause", "unpause", "trigger", "wait", "wait",
+				"startFault", "startFault", "stopFault", "failWorkflow", "cancelWorkflow",
+				"terminateWorkflow", "timeOutWorkflow", "redeliver", "unknownCompletion",
+				"earlyCompletion", "redispatch",
 			}).Draw(rt, "op")
 
 			switch op {
@@ -59,6 +62,26 @@ func TestSchedulerProperties(t *testing.T) {
 				_ = d.Unpause()
 			case "trigger":
 				_ = d.TriggerImmediately()
+			case "startFault":
+				d.InjectStartFault(rapid.SampledFrom(schedulertest.StartFaults).Draw(rt, "startFault"))
+			case "stopFault":
+				d.InjectStopFault()
+			case "failWorkflow":
+				d.FailWorkflow()
+			case "cancelWorkflow":
+				d.CancelWorkflow()
+			case "terminateWorkflow":
+				d.TerminateWorkflow()
+			case "timeOutWorkflow":
+				d.TimeOutWorkflow()
+			case "redeliver":
+				d.RedeliverCompletion()
+			case "unknownCompletion":
+				d.DeliverUnknownCompletion()
+			case "earlyCompletion":
+				d.DeliverEarlyCompletion()
+			case "redispatch":
+				d.RedispatchSideEffect(rapid.IntRange(0, 1<<16).Draw(rt, "redispatchPick"))
 			case "wait":
 				// Lands the next external event between two task fire times.
 				d.Wait(time.Duration(rapid.IntRange(1, 600).Draw(rt, "waitSec")) * time.Second)
@@ -101,7 +124,10 @@ func drawSchedule(rt *rapid.T, start time.Time, idle time.Duration) *schedulepb.
 		enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,
 		enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL,
 		enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+		enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER,
+		enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER,
 	}).Draw(rt, "overlapPolicy")
+	s.Policies.PauseOnFailure = rapid.Bool().Draw(rt, "pauseOnFailure")
 
 	switch rapid.SampledFrom([]string{"forever", "endTime", "oneShot"}).Draw(rt, "shape") {
 	case "endTime":

@@ -2,7 +2,6 @@ package schedulertest
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 )
 
@@ -139,10 +138,10 @@ func checkLedger(prev *Snapshot, cur Snapshot) []Violation {
 
 	// Terminal half: a schedule never closes while a start it buffered is
 	// still waiting for InvokerExecuteTask (temporal#13016).
-	if cur.Closed && len(cur.PendingStarts) > 0 {
+	if lost := cur.unsentStarts(); cur.Closed && len(lost) > 0 {
 		add("ledger-lost-start",
 			"scheduler closed with %d buffered start(s) never sent to StartWorkflowExecution: %v",
-			len(cur.PendingStarts), slices.Sorted(maps.Keys(cur.PendingStarts)))
+			len(lost), lost)
 	}
 	if prev == nil {
 		return violations
@@ -162,11 +161,39 @@ func checkLedger(prev *Snapshot, cur Snapshot) []Violation {
 		}
 	}
 	discarded := (cur.OverlapSkipped - prev.OverlapSkipped) + (cur.DroppedStarts - prev.DroppedStarts)
-	if int64(len(silent)) > discarded {
+	// CANCEL_OTHER and TERMINATE_OTHER replace an unsent start with a newer one
+	// and count it nowhere (legacyscheduler.ProcessBuffer, shared with V1), so
+	// conservation cannot be checked under them.
+	if int64(len(silent)) > discarded && !cur.ReplacesPendingStarts && !prev.ReplacesPendingStarts {
 		slices.Sort(silent)
 		add("ledger-silent-drop",
 			"%d buffered start(s) left the buffer without a start RPC, but only %d discard(s) were recorded: %v",
 			len(silent), discarded, silent)
 	}
 	return violations
+}
+
+// tolerateKnownBugUnrecordedCompletion excuses a known bug so the property test
+// can keep looking for others. When a start RPC's response is lost the start
+// stays buffered for a retry; if the workflow then completes before the retry
+// and the retry fails transiently, no further retry is armed for it. The action
+// is recorded only when something else wakes the invoker, and never if the
+// schedule idle-closes first, leaving ActionCount, RemainingActions and
+// RecentActions short by one action that did run.
+//
+// TestFaults_StartRecordedAfterLostResponseAndEarlyCompletion is the regression
+// test; delete this once it passes.
+var tolerateKnownBugUnrecordedCompletion = true
+
+// unsentStarts returns the pending starts the schedule still owes a start RPC, sorted.
+func (snap Snapshot) unsentStarts() []string {
+	var out []string
+	for id := range snap.PendingStarts {
+		if _, unrecorded := snap.UnrecordedCompletions[id]; unrecorded && tolerateKnownBugUnrecordedCompletion {
+			continue
+		}
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
 }
