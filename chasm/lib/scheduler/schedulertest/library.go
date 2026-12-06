@@ -145,6 +145,7 @@ func NewTestLibrary(
 		}),
 		scheduler.NewSchedulerCallbacksTaskHandler(scheduler.SchedulerCallbacksTaskHandlerOptions{
 			Config:         config,
+			MetricsHandler: metrics.NoopMetricsHandler,
 			HistoryClient:  historyClient,
 			FrontendClient: frontendClient,
 		}),

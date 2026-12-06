@@ -38,56 +38,7 @@ func TestSchedulerProperties(t *testing.T) {
 
 		numOps := rapid.IntRange(1, 60).Draw(rt, "numOps")
 		for range numOps {
-			// Bias toward stepping; pure steps let InvokerExecuteTask lag behind generator and idle tasks.
-			op := rapid.SampledFrom([]string{
-				"step", "step", "pure", "pure", "sideEffect", "complete",
-				"pause", "unpause", "trigger", "wait", "wait",
-				"startFault", "startFault", "stopFault", "failWorkflow", "cancelWorkflow",
-				"terminateWorkflow", "timeOutWorkflow", "redeliver", "unknownCompletion",
-				"earlyCompletion", "redispatch",
-			}).Draw(rt, "op")
-
-			switch op {
-			case "step":
-				d.Step()
-			case "pure":
-				d.StepPure()
-			case "sideEffect":
-				d.StepSideEffect()
-			case "complete":
-				d.CompleteWorkflow()
-			case "pause":
-				_ = d.Pause()
-			case "unpause":
-				_ = d.Unpause()
-			case "trigger":
-				_ = d.TriggerImmediately()
-			case "startFault":
-				d.InjectStartFault(rapid.SampledFrom(schedulertest.StartFaults).Draw(rt, "startFault"))
-			case "stopFault":
-				d.InjectStopFault()
-			case "failWorkflow":
-				d.FailWorkflow()
-			case "cancelWorkflow":
-				d.CancelWorkflow()
-			case "terminateWorkflow":
-				d.TerminateWorkflow()
-			case "timeOutWorkflow":
-				d.TimeOutWorkflow()
-			case "redeliver":
-				d.RedeliverCompletion()
-			case "unknownCompletion":
-				d.DeliverUnknownCompletion()
-			case "earlyCompletion":
-				d.DeliverEarlyCompletion()
-			case "redispatch":
-				d.RedispatchSideEffect(rapid.IntRange(0, 1<<16).Draw(rt, "redispatchPick"))
-			case "wait":
-				// Lands the next external event between two task fire times.
-				d.Wait(time.Duration(rapid.IntRange(1, 600).Draw(rt, "waitSec")) * time.Second)
-			default:
-				rt.Fatalf("unhandled op %q", op)
-			}
+			applyRandomOp(rt, d)
 		}
 
 		res := d.Drain(drainHorizon(sched, idle))
@@ -153,4 +104,58 @@ func drawSchedule(rt *rapid.T, start time.Time, idle time.Duration) *schedulepb.
 	}
 
 	return s
+}
+
+// applyRandomOp draws one operation or fault and applies it to the driver.
+func applyRandomOp(rt *rapid.T, d *schedulertest.Driver) {
+	// Bias toward stepping; pure steps let InvokerExecuteTask lag behind generator and idle tasks.
+	op := rapid.SampledFrom([]string{
+		"step", "step", "pure", "pure", "sideEffect", "complete",
+		"pause", "unpause", "trigger", "wait", "wait",
+		"startFault", "startFault", "stopFault", "failWorkflow", "cancelWorkflow",
+		"terminateWorkflow", "timeOutWorkflow", "redeliver", "unknownCompletion",
+		"earlyCompletion", "redispatch",
+	}).Draw(rt, "op")
+
+	switch op {
+	case "step":
+		d.Step()
+	case "pure":
+		d.StepPure()
+	case "sideEffect":
+		d.StepSideEffect()
+	case "complete":
+		d.CompleteWorkflow()
+	case "pause":
+		_ = d.Pause()
+	case "unpause":
+		_ = d.Unpause()
+	case "trigger":
+		_ = d.TriggerImmediately()
+	case "startFault":
+		d.InjectStartFault(rapid.SampledFrom(schedulertest.StartFaults).Draw(rt, "startFault"))
+	case "stopFault":
+		d.InjectStopFault()
+	case "failWorkflow":
+		d.FailWorkflow()
+	case "cancelWorkflow":
+		d.CancelWorkflow()
+	case "terminateWorkflow":
+		d.TerminateWorkflow()
+	case "timeOutWorkflow":
+		d.TimeOutWorkflow()
+	case "redeliver":
+		d.RedeliverCompletion()
+	case "unknownCompletion":
+		d.DeliverUnknownCompletion()
+	case "earlyCompletion":
+		d.DeliverEarlyCompletion()
+	case "redispatch":
+		d.RedispatchSideEffect(rapid.IntRange(0, 1<<16).Draw(rt, "redispatchPick"))
+	case "wait":
+		// Lands the next external event between two task fire times.
+		d.Wait(time.Duration(rapid.IntRange(1, 600).Draw(rt, "waitSec")) * time.Second)
+	default:
+		rt.Fatalf("unhandled op %q", op)
+	}
 }

@@ -43,7 +43,9 @@ func CheckInvariants(prev *Snapshot, cur Snapshot) []Violation {
 
 	// (2) Idle correctness: a held-open schedule must never have an idle-close
 	// armed; idle close would race the customer's intent to resume/drain.
-	if cur.IsHeldOpen && !cur.IdleCloseTime.IsZero() {
+	// A migration to V1 pauses the schedule itself and leaves any armed idle
+	// close in place until it closes the schedule, still paused.
+	if cur.IsHeldOpen && !cur.IdleCloseTime.IsZero() && !cur.Migrating && !cur.Closed {
 		add("idle-not-while-held-open",
 			"scheduler is held open (paused=%v backfillers=%d) but has idle close armed at %s",
 			cur.Paused, cur.BackfillerCount, cur.IdleCloseTime.Format("2006-01-02T15:04:05"))
@@ -72,7 +74,21 @@ func CheckInvariants(prev *Snapshot, cur Snapshot) []Violation {
 
 	violations = append(violations, checkLedger(prev, cur)...)
 
+	// (2c) A V2->V1 migration starts exactly one V1 scheduler workflow.
+	if cur.MigrationExports > 1 {
+		add("migration-double-export", "%d V1 scheduler workflows were started for one schedule", cur.MigrationExports)
+	}
+
 	if prev != nil {
+		// (2d) Frozen while migrating: once the schedule has begun handing off to
+		// V1 it must start nothing itself, or V1 starts the same action again
+		// from the buffer it is handed.
+		if prev.Migrating && cur.ServerStarted > prev.ServerStarted {
+			add("migration-not-frozen",
+				"%d workflow(s) were started after the migration to V1 began",
+				cur.ServerStarted-prev.ServerStarted)
+		}
+
 		// (3) Closed is terminal: a closed schedule must never reopen.
 		if prev.Closed && !cur.Closed {
 			add("closed-terminal", "scheduler reopened after being closed")
@@ -131,8 +147,8 @@ func checkLedger(prev *Snapshot, cur Snapshot) []Violation {
 		violations = append(violations, Violation{Name: name, Message: fmt.Sprintf(format, args...)})
 	}
 
-	if cur.Migrating {
-		// A migration hands the buffer to the V1 workflow.
+	if cur.Migrating || cur.MigrationExports > 0 {
+		// A migration hands the buffer to the V1 workflow, then closes the schedule.
 		return nil
 	}
 

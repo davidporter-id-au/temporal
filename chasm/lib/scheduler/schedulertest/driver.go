@@ -31,6 +31,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// maxFailedDispatches stops a task that fails every time from spinning a test forever.
+const maxFailedDispatches = 1000
+
 // maxKeyFireTime is the sentinel returned by MockNodeBackend.LastDeletePureTaskCall
 // when the tree has no pending pure task. It matches the value passed by
 // Node.closeTransactionGeneratePhysicalPureTask in that case.
@@ -70,6 +73,12 @@ type Driver struct {
 	dispatchedSideEffects map[*tasks.ChasmTask]struct{}
 	// dispatchedOrder lists the same tasks in dispatch order, for RedispatchSideEffect.
 	dispatchedOrder []*tasks.ChasmTask
+	// importedActionCount is Info.ActionCount at creation: non-zero only for a
+	// schedule migrated from V1, whose earlier actions this driver did not see.
+	importedActionCount int64
+	// failedDispatches counts side-effect task executions that returned an error
+	// and were left pending for a retry.
+	failedDispatches int
 	// completeMu serializes completions delivered from inside concurrent start RPCs.
 	completeMu sync.Mutex
 
@@ -231,9 +240,20 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 	faults := &faultState{
 		serverStarted: make(map[string]struct{}),
 		lostResponses: make(map[string]struct{}),
+		attached:      make(map[string]struct{}),
 	}
 	frontend.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *workflowservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.StartWorkflowExecutionResponse, error) {
+			if req.GetOnConflictOptions().GetAttachCompletionCallbacks() {
+				// SchedulerCallbacksTask attaching a callback to a workflow V1 started.
+				rpcMu.Lock()
+				defer rpcMu.Unlock()
+				if err := faults.takeAttachFault(); err != nil {
+					return nil, err
+				}
+				faults.attached[req.GetRequestId()] = struct{}{}
+				return &workflowservice.StartWorkflowExecutionResponse{RunId: "attached"}, nil
+			}
 			countAction()
 			rpcMu.Lock()
 			startRequests[req.GetRequestId()] = struct{}{}
@@ -276,15 +296,23 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 			return &historyservice.RequestCancelWorkflowExecutionResponse{}, nil
 		}).AnyTimes()
 	// The callbacks task (used for migrated running workflows) describes each
-	// running workflow; report it completed so watchers resolve deterministically.
+	// running workflow. It reports it completed unless a test queued another outcome.
 	history.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ *historyservice.DescribeWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.DescribeWorkflowExecutionResponse, error) {
-			return &historyservice.DescribeWorkflowExecutionResponse{
-				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-					Status:    enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
-					CloseTime: timestamppb.New(ts.Now()),
-				},
-			}, nil
+			outcome := faults.takeDescribeOutcome()
+			if outcome.err != nil {
+				return nil, outcome.err
+			}
+			info := &workflowpb.WorkflowExecutionInfo{Status: outcome.status}
+			if outcome.status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				info.CloseTime = timestamppb.New(ts.Now())
+			}
+			return &historyservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: info}, nil
+		}).AnyTimes()
+	// SchedulerMigrateToWorkflowTask starts the V1 scheduler workflow through history.
+	history.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *historyservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.StartWorkflowExecutionResponse, error) {
+			return faults.startLegacyWorkflow(req)
 		}).AnyTimes()
 
 	specProcessor := NewRealSpecProcessor(ctrl, logger)
@@ -341,6 +369,9 @@ func (d *Driver) startExecution(startFn func(chasm.MutableContext) (*scheduler.S
 	}
 
 	d.ref = chasm.NewComponentRef[*scheduler.Scheduler](d.execKey)
+	d.ReadScheduler(func(s *scheduler.Scheduler, _ chasm.Context) {
+		d.importedActionCount = s.Info.GetActionCount()
+	})
 }
 
 // Now returns the engine's current clock time.
@@ -509,9 +540,11 @@ func (d *Driver) StepSideEffect() bool {
 		return false
 	}
 
-	d.dispatchedSideEffects[next] = struct{}{}
-	d.dispatchedOrder = append(d.dispatchedOrder, next)
-	d.executeSideEffect(next)
+	if !d.executeSideEffect(next) {
+		// The handler failed; the queue will run the task again.
+		d.failedDispatches++
+		return d.failedDispatches < maxFailedDispatches
+	}
 	return true
 }
 
@@ -574,7 +607,7 @@ func (d *Driver) oldestRunningStartTime() (time.Time, bool) {
 			return
 		}
 		for _, start := range s.Invoker.Get(ctx).GetBufferedStarts() {
-			if start.GetRunId() == "" || start.GetCompleted() != nil {
+			if start.GetRunId() == "" || start.GetCompleted() != nil || !d.canCallBack(start.GetRequestId()) {
 				continue
 			}
 			if st := start.GetStartTime().AsTime(); !have || st.Before(oldest) {
@@ -604,7 +637,7 @@ func (d *Driver) completeOldest(outcome completionOutcome) bool {
 		}
 		var oldest *schedulespb.BufferedStart
 		for _, start := range s.Invoker.Get(ctx).GetBufferedStarts() {
-			if start.GetRunId() == "" || start.GetCompleted() != nil {
+			if start.GetRunId() == "" || start.GetCompleted() != nil || !d.canCallBack(start.GetRequestId()) {
 				continue
 			}
 			if oldest == nil || start.GetStartTime().AsTime().Before(oldest.GetStartTime().AsTime()) {
@@ -747,6 +780,9 @@ func (d *Driver) MigrateToWorkflow() error {
 		})
 		return merr
 	})
+	if err == nil && d.AfterStep != nil {
+		d.AfterStep(d)
+	}
 	return err
 }
 
@@ -789,7 +825,8 @@ type Snapshot struct {
 	// ReplacesPendingStarts is true under CANCEL_OTHER and TERMINATE_OTHER, where
 	// a newer start replaces an older one that has not been sent yet.
 	ReplacesPendingStarts bool
-	// ActionCount mirrors Info.ActionCount, the customer-visible count of actions taken.
+	// ActionCount is Info.ActionCount, the customer-visible count of actions
+	// taken, less any count imported from V1.
 	// ServerStarted is the number of distinct starts the server accepted.
 	// LostResponses is how many of those the scheduler was told had failed.
 	ActionCount   int64
@@ -817,6 +854,8 @@ type Snapshot struct {
 	// Migrating is true once the schedule hands off to a V1 workflow, which
 	// takes its buffered starts with it.
 	Migrating bool
+	// MigrationExports counts the V1 scheduler workflows started by a V2->V1 migration.
+	MigrationExports int
 	// DeferredStarts are pending starts waiting on a workflow completion
 	// (Attempt == -1); RunningWorkflows counts started, uncompleted workflows.
 	DeferredStarts   int
@@ -840,6 +879,7 @@ func (d *Driver) Snapshot() Snapshot {
 		DroppedStarts:          d.droppedStarts(),
 		ServerStarted:          d.serverStartedCount(),
 		LostResponses:          d.lostResponseCount(),
+		MigrationExports:       len(d.MigrationExports()),
 	}
 	d.ReadScheduler(func(s *scheduler.Scheduler, ctx chasm.Context) {
 		snap.Closed = s.Closed
@@ -849,7 +889,7 @@ func (d *Driver) Snapshot() Snapshot {
 		snap.RemainingActions = s.Schedule.GetState().GetRemainingActions()
 		snap.BackfillerCount = len(s.Backfillers)
 		snap.OverlapSkipped = s.Info.GetOverlapSkipped()
-		snap.ActionCount = s.Info.GetActionCount()
+		snap.ActionCount = s.Info.GetActionCount() - d.importedActionCount
 		switch s.Schedule.GetPolicies().GetOverlapPolicy() {
 		case enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER:
 			snap.ReplacesPendingStarts = true

@@ -11,10 +11,12 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/scheduler"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -130,6 +132,16 @@ type faultState struct {
 	serverStarted map[string]struct{}
 	// lostResponses holds the request IDs whose start response was lost at least once.
 	lostResponses map[string]struct{}
+	// attached holds the request IDs of V1-started workflows that had a
+	// completion callback attached after migration.
+	attached map[string]struct{}
+	// attachQueue, describeQueue and legacyQueue fault the callback attach,
+	// describe and V1-workflow start RPCs, one entry per RPC.
+	attachQueue   []error
+	describeQueue []describeOutcome
+	legacyQueue   []error
+	// legacyStarts records every V1 scheduler workflow start the server accepted.
+	legacyStarts []*historyservice.StartWorkflowExecutionRequest
 	// onStarted delivers a completion for a request from inside the start RPC.
 	onStarted func(requestID string)
 }
@@ -156,6 +168,134 @@ func (f *faultState) takeStopFault() error {
 	return next
 }
 
+// takeAttachFault pops the next callback-attach fault. The caller holds mu.
+func (f *faultState) takeAttachFault() error {
+	if len(f.attachQueue) == 0 {
+		return nil
+	}
+	next := f.attachQueue[0]
+	f.attachQueue = f.attachQueue[1:]
+	return next
+}
+
+type describeOutcome struct {
+	status enumspb.WorkflowExecutionStatus
+	err    error
+}
+
+// takeDescribeOutcome pops the next describe outcome; by default the workflow completed.
+func (f *faultState) takeDescribeOutcome() describeOutcome {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.describeQueue) == 0 {
+		return describeOutcome{status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED}
+	}
+	next := f.describeQueue[0]
+	f.describeQueue = f.describeQueue[1:]
+	return next
+}
+
+// startLegacyWorkflow is the history StartWorkflowExecution stub behind a V2->V1 migration.
+func (f *faultState) startLegacyWorkflow(req *historyservice.StartWorkflowExecutionRequest) (*historyservice.StartWorkflowExecutionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.legacyQueue) > 0 {
+		err := f.legacyQueue[0]
+		f.legacyQueue = f.legacyQueue[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(f.legacyStarts) > 0 {
+		// WorkflowIdConflictPolicy FAIL: the V1 workflow is already running.
+		return nil, serviceerror.NewWorkflowExecutionAlreadyStarted("V1 scheduler workflow already running", "", "legacy-run")
+	}
+	f.legacyStarts = append(f.legacyStarts, req)
+	return &historyservice.StartWorkflowExecutionResponse{RunId: "legacy-run"}, nil
+}
+
+// DescribeOutcome is what DescribeWorkflowExecution reports for a workflow V1 started.
+type DescribeOutcome int
+
+const (
+	// DescribeRunning reports the workflow still running, so a callback gets attached.
+	DescribeRunning DescribeOutcome = iota + 1
+	// DescribeCompleted, DescribeFailed and DescribeNotFound report it gone.
+	DescribeCompleted
+	DescribeFailed
+	DescribeNotFound
+	// DescribeUnavailable fails the RPC with a transient error.
+	DescribeUnavailable
+)
+
+// DescribeOutcomes lists every DescribeOutcome, for tests that draw one at random.
+var DescribeOutcomes = []DescribeOutcome{
+	DescribeRunning, DescribeCompleted, DescribeFailed, DescribeNotFound, DescribeUnavailable,
+}
+
+// InjectDescribeOutcome sets what the next DescribeWorkflowExecution RPC with
+// no outcome queued for it reports.
+func (d *Driver) InjectDescribeOutcome(outcome DescribeOutcome) {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	var next describeOutcome
+	switch outcome {
+	case DescribeRunning:
+		next.status = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	case DescribeFailed:
+		next.status = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
+	case DescribeNotFound:
+		next.err = serviceerror.NewNotFound("injected: workflow not found")
+	case DescribeUnavailable:
+		next.err = serviceerror.NewUnavailable("injected: unavailable")
+	default:
+		next.status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	}
+	d.faults.describeQueue = append(d.faults.describeQueue, next)
+}
+
+// InjectAttachFault makes the next callback-attach RPC fail with a transient error.
+func (d *Driver) InjectAttachFault() {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	d.faults.attachQueue = append(d.faults.attachQueue, serviceerror.NewUnavailable("injected: unavailable"))
+}
+
+// InjectLegacyStartFault makes the next start of the V1 scheduler workflow,
+// issued by a V2->V1 migration, fail with a transient error.
+func (d *Driver) InjectLegacyStartFault() {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	d.faults.legacyQueue = append(d.faults.legacyQueue, serviceerror.NewUnavailable("injected: unavailable"))
+}
+
+// MigrationExports returns the StartScheduleArgs of every V1 scheduler workflow
+// a V2->V1 migration started, decoded from the start request's input.
+func (d *Driver) MigrationExports() []*schedulespb.StartScheduleArgs {
+	d.T.Helper()
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	out := make([]*schedulespb.StartScheduleArgs, 0, len(d.faults.legacyStarts))
+	for _, req := range d.faults.legacyStarts {
+		args := &schedulespb.StartScheduleArgs{}
+		if err := sdk.PreferProtoDataConverter.FromPayloads(req.GetStartRequest().GetInput(), args); err != nil {
+			d.T.Fatalf("decoding migrated StartScheduleArgs failed: %v", err)
+		}
+		out = append(out, args)
+	}
+	return out
+}
+
+// canCallBack reports whether the workflow behind requestID can deliver a
+// completion callback: this scheduler started it, or attached a callback to it.
+func (d *Driver) canCallBack(requestID string) bool {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	_, started := d.faults.serverStarted[requestID]
+	_, attached := d.faults.attached[requestID]
+	return started || attached
+}
+
 // InjectStartFault makes the next StartWorkflowExecution RPC that has no fault
 // queued for it fail in the given way. Faults queue up, one per RPC.
 func (d *Driver) InjectStartFault(fault StartFault) {
@@ -177,6 +317,9 @@ func (d *Driver) ClearFaults() {
 	defer d.rpcMu.Unlock()
 	d.faults.startQueue = nil
 	d.faults.stopQueue = nil
+	d.faults.attachQueue = nil
+	d.faults.describeQueue = nil
+	d.faults.legacyQueue = nil
 }
 
 // completeDuringStart delivers a completion from inside the start RPC. The
@@ -313,13 +456,19 @@ func (d *Driver) RedispatchSideEffect(pick int) bool {
 	if len(d.dispatchedOrder) == 0 {
 		return false
 	}
-	d.executeSideEffect(d.dispatchedOrder[pick%len(d.dispatchedOrder)])
+	_ = d.executeSideEffect(d.dispatchedOrder[pick%len(d.dispatchedOrder)])
 	return true
 }
 
-// executeSideEffect runs one physical side-effect task and commits.
-func (d *Driver) executeSideEffect(task *tasks.ChasmTask) {
+// executeSideEffect runs one physical side-effect task and commits. It returns
+// false if the handler returned an error, in which case the queue would retry it.
+func (d *Driver) executeSideEffect(task *tasks.ChasmTask) bool {
 	d.T.Helper()
+	_, redispatch := d.dispatchedSideEffects[task]
+	if !redispatch {
+		d.dispatchedSideEffects[task] = struct{}{}
+		d.dispatchedOrder = append(d.dispatchedOrder, task)
+	}
 	actionsBefore := d.actionCount()
 	execErr := d.node().ExecuteSideEffectTask(
 		chasm.NewEngineContext(context.Background(), d.Engine),
@@ -331,9 +480,14 @@ func (d *Driver) executeSideEffect(task *tasks.ChasmTask) {
 		// A NotFound means the logical task was superseded/removed before
 		// dispatch (the backend accumulates physical tasks append-only, so a
 		// stale one can linger). Production drops these; so do we.
-		if _, ok := errors.AsType[*serviceerror.NotFound](execErr); !ok {
-			d.T.Fatalf("ExecuteSideEffectTask failed: %v", execErr)
+		if _, ok := errors.AsType[*serviceerror.NotFound](execErr); ok {
+			execErr = nil
 		}
+	}
+	if execErr != nil && !redispatch {
+		// Left pending: the queue retries a task whose handler failed.
+		delete(d.dispatchedSideEffects, task)
+		d.dispatchedOrder = d.dispatchedOrder[:len(d.dispatchedOrder)-1]
 	}
 	// Track the most actions any single side-effect task (i.e. one
 	// InvokerExecuteTask) took, for the action-budget invariant.
@@ -346,4 +500,5 @@ func (d *Driver) executeSideEffect(task *tasks.ChasmTask) {
 	if d.AfterStep != nil {
 		d.AfterStep(d)
 	}
+	return execErr == nil
 }
